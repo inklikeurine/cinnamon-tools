@@ -259,6 +259,7 @@ dialog process writes Cinnamon's settings file (§9) and calls
   `-geometry -composite`.
 - **Cinnamon redraws the background only when `picture-uri` changes**;
   alternate two output filenames if you set the same wallpaper twice.
+  (6.6. Cinnamon 6.8 draws backgrounds differently: see §15.)
 - **AppletSettings `filechooser` may return a `file://` URI**; normalise
   before use.
 - **Overlays**: register actors with `Main.layoutManager.addChrome(actor)`
@@ -307,3 +308,83 @@ relative paths), so a test sees what the shell will see. Modules that touch `imp
 `Clutter` need the live session: `run.py --live`. A parse-only check for
 any file is `new Function(source)` under `cjs`, which is what `check.py`
 does.
+
+## 15. Cinnamon 6.8 (Linux Mint 27)
+
+Checked 2026-12-02 on the Mint 27 beta (Cinnamon 6.8.4, Muffin 6.8.6,
+cjs 140.3), in a VM with two monitors, X11 and Wayland sessions, unless a
+line says it was only read in the code.
+
+- **Backgrounds are drawn by `cinnamon-background-daemon`**, not by
+  Cinnamon's own process: the X root window on X11, one gtk4-layer-shell
+  surface per monitor on Wayland, with a 1.5 s crossfade. The model is in
+  GSettings `org.cinnamon.desktop.background`: `background-mode`
+  (`mirror` default, `spanned`, `independent`) and `picture-uri-list`
+  (`aa{sv}`, one entry per monitor in independent mode).
+- **The old keys are translated, not honoured.** Writing `picture-uri`
+  (once Cinnamon has been up ~10 s) moves the picture into
+  `picture-uri-list` as one `zoom` entry, empties `picture-uri` and sets
+  `background-mode` back to `mirror`; `picture-options` `spanned` is
+  ignored. A composite meant to span the monitors therefore shows its
+  middle on every monitor, and the old keys can't reach spanned mode.
+- **`CinnamonBg` is the way in** (`imports.gi.CinnamonBg`; from Python
+  the typelib is in `/usr/lib/x86_64-linux-gnu/cinnamon`, not on the
+  default path):
+  - `List.new()`; `set_mode(CinnamonBg.Mode.INDEPENDENT|SPANNED|MIRROR)`
+    rewrites the model, so wait for `config-changed` before reading back.
+  - `get_monitor_infos()` is **empty until `monitors-changed`** (the
+    layout loads asynchronously). Each info has `connector`,
+    `display_name`, geometry, `index` and `primary`. Two identical monitors
+    have the same `display_name`; key on the connector.
+  - `get_item_for_monitor(i)` → an `Item` with `connector`, `picture-uri`
+    (local `file://` only), `picture-options` (`none`, `wallpaper`,
+    `centered`, `scaled`, `stretched`, `zoom`), colours, `slideshow` and
+    `slideshow-source`. Mirror and spanned hold one item with an empty
+    connector.
+  - `save()` writes the model, and prunes monitors that aren't connected.
+    `save_pictures()` writes only the pictures, for a rotation; it never
+    adds or removes entries.
+  - Signals: `config-changed` (a deliberate change: mode, placement,
+    colours, a slideshow switched on, the monitor set),
+    `picture-uri-changed` (only a picture moved, as a slideshow tick does),
+    `monitors-changed`.
+  - Independent (one picture per connector) and spanned (one picture at the
+    full canvas size, `zoom`) both showed correctly in X11 and Wayland, and
+    both survived a Cinnamon restart.
+- **The slideshow is per monitor.** Each item has `slideshow` and
+  `slideshow-source` (`directory://…`); `delay` (minutes), `random-order`
+  and `slideshow-paused` stay global in
+  `org.cinnamon.desktop.background.slideshow`. The old global
+  `slideshow-enabled` no longer drives the items. `List.has_slideshow()`
+  says whether any monitor runs one. On a slideshow monitor, a picture
+  written by anything else is replaced at the next tick.
+- **Screenshots moved.** `Screenshot`, `ScreenshotArea` and
+  `ScreenshotWindow` are gone from `org.Cinnamon` (X11 and Wayland; calling
+  them answers `UnknownMethod`). They're on bus name
+  `org.cinnamon.Screenshot`, object `/org/cinnamon/Screenshot`, with the
+  arguments reordered, for example `ScreenshotArea(i x, i y, i w, i h,
+  b include_cursor, s filename, b copy_to_clipboard) → (b, s)`. They work
+  under Wayland. `harness/run.py` uses whichever exists
+  (`tools/lib/screenshot.py`).
+- **cinnamon-settings modules import each other as `bin.<name>`** (6.6:
+  plain `<name>`), for example `from bin import KeybindingTable` in
+  `SettingsWidgets.py`. A test that does `import KeybindingTable` and
+  patches it gets a second copy of the module that 6.8's widgets never
+  use. In 6.8's `KeybindingTable`, a single-instance xlet's keybindings are
+  looked up with the uuid as the config id:
+  `lookup_json_keybinding(uuid, uuid, key)`. A shortcut set through it
+  reached Cinnamon's keybindings and the running applet.
+- **Monitor names under Wayland:** Cinnamon's own GDK runs on Xwayland
+  there, and both it and a native-Wayland GTK 3 window (an applet's
+  settings window) reported the real connector names (`Virtual-1`), as on
+  X11. Muffin's `global.display.get_monitor_name(i)` gives the display name,
+  not the connector. Only checked on virtual monitors so far.
+- **Logs on Wayland:** Mint's LightDM session wrapper sends the Wayland
+  session's output, Cinnamon's `global.log`/`logError` included, to
+  `~/.xsession-errors` as on X11, so `run.py`'s log check works there.
+  Another display manager may not.
+- **Version folders** (read in `js/ui/extension.js`, also in 6.6, not yet
+  used): an xlet may ship subfolders named by Cinnamon version (`6.8/`).
+  `findExtensionSubdirectory` loads the highest one at or below the
+  running version, else the main folder.
+
