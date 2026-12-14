@@ -24,12 +24,16 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
+      # A pull request from a fork is fetched only to be read: no step runs its
+      # code, and no credentials are kept. actions/checkout v7 refuses fork pull
+      # requests under pull_request_target unless this is set.
       - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           path: __SHORTNAME__
           fetch-depth: 0
           persist-credentials: false
+          allow-unsafe-pr-checkout: true
 
       - uses: actions/checkout@v7
         with:
