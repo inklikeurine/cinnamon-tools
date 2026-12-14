@@ -280,6 +280,7 @@ def run_tests():
 # ---------------------------------------------------------------------------
 def run_live():
     from gi.repository import Gio, GLib  # noqa: E402  (PyGObject is on Mint by default)
+    from lib.screenshot import AreaScreenshot  # noqa: E402
 
     r = {"ran": True, "pass": True, "installed": None, "addedToPanel": False, "panel": None,
          "probe": None, "preChecks": [], "checks": [], "postChecks": [], "logFile": str(XSESSION_ERRORS), "logLines": [], "screenshots": []}
@@ -547,6 +548,7 @@ def run_live():
         except GLib.Error:
             geo = None
         shots = []
+        shooter = AreaScreenshot(bus)
         r["geometry"] = geo
         if geo and geo.get("applet") and not geo["applet"].get("mapped"):
             # Auto-hidden panel: the actor is off-screen (y < 0) and unmapped, so a
@@ -565,7 +567,7 @@ def run_live():
                 if path.exists():
                     path.unlink()
                 try:
-                    call("ScreenshotArea", GLib.Variant("(biiiibs)", [False, x, y, w, h, False, str(path)]))
+                    shooter.take(x, y, w, h, str(path))   # 6.6's org.Cinnamon, else 6.8's org.cinnamon.Screenshot
                 except GLib.Error as e:
                     log.append(f"screenshot {name} failed: {e.message}")
                     continue

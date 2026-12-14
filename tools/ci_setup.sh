@@ -1,7 +1,8 @@
 #!/bin/sh
 # Installs what the validator and the headless tests need, inside the
-# Linux Mint 22.3 container the pull request checks run in (checks.yml):
-# Cinnamon 6.6's script engine (cjs) and shared JavaScript, the settings
+# Linux Mint containers the pull request checks run in (checks.yml): Mint
+# 22.3 (Cinnamon 6.6) and Mint 27 (Cinnamon 6.8, checked 2026-12-07 with the
+# same package list). Cinnamon's script engine (cjs) and shared JavaScript, the settings
 # definitions and Python libraries applets use, a throwaway X display for
 # tests that open a window, and a message bus for the D-Bus tests.
 #

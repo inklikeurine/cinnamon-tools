@@ -4,6 +4,10 @@ name: Checks
 # tests and, on pull requests, proof that the new tests fail without the
 # change. They run in Linux Mint 22.3, so the tests get Cinnamon 6.6's own
 # script engine (cjs) and libraries, the same as on the maintainer's desktop.
+# The validator and the tests also run in Linux Mint 27 (Cinnamon 6.8), as
+# "Validate and test on Mint 27 (informational)": not a required check, so it
+# doesn't block a merge until Mint 27 is final. The required check keeps its
+# name, "Validate and test", and is the Mint 22.3 run.
 # The live check needs a running Cinnamon desktop, so it can't run here; it is
 # a local step (AGENTS.md, Checking your work).
 #
@@ -26,10 +30,14 @@ permissions:
 
 jobs:
   checks:
-    name: Validate and test
+    name: ${{ matrix.mint == '22.3' && 'Validate and test' || 'Validate and test on Mint 27 (informational)' }}
     runs-on: ubuntu-24.04
-    container: linuxmintd/mint22.3-amd64
+    container: linuxmintd/mint${{ matrix.mint }}-amd64
     timeout-minutes: 30
+    strategy:
+      fail-fast: false          # a Mint 27 failure shouldn't cancel the required Mint 22.3 run
+      matrix:
+        mint: ['22.3', '27']
     steps:
       # Before the checkouts: without git in the container, actions/checkout
       # downloads a copy with no history or release tags.
@@ -75,8 +83,10 @@ jobs:
         working-directory: __SHORTNAME__
         run: xvfb-run -a python3 ../cinnamon-tools/harness/run.py __UUID__ --tests
 
+      # Once is enough: this is a gate on the pull request, and the required
+      # Mint 22.3 run does it.
       - name: New tests fail without the change
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' && matrix.mint == '22.3'
         working-directory: __SHORTNAME__
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}

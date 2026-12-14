@@ -72,7 +72,11 @@ Each applet has two workflows, copied from `templates/repo/`:
   container so the tests get Cinnamon 6.6's own engine and libraries. On a
   pull request it also runs `tools/fail_first.py`: the pull request's new
   or changed test suites must fail against the code on `main`, or they
-  don't test the change.
+  don't test the change. The validator and the tests run a second time in a
+  Linux Mint 27 container (Cinnamon 6.8), as *Validate and test on Mint 27
+  (informational)*. That one is not a required check, so it doesn't block a
+  merge until Mint 27 is final; then add it to the repository's required
+  checks.
 - **`guards.yml`: Guards.** Runs `tools/pr_guards.py`, which only reads the
   change. GitHub runs this workflow as it is on `main`, so a pull request
   can't edit it away. It fails when a pull request edits or removes an
@@ -107,7 +111,8 @@ tested together. Otherwise the tools' `main` is used.
 A change here changes every applet's checks, so this repository's own
 `checks.yml` runs each public applet's validator and tests (against that
 applet's `main`, or a branch with the same name as this pull request's)
-with the tools from the pull request, plus the tests in `tests/shared/`.
+with the tools from the pull request, plus the tests in `tests/shared/`, in
+Linux Mint 22.3 and (informational, as above) Linux Mint 27.
 Dependabot's updates go through it too: merge one only when it's green.
 
 ## The live check
