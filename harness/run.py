@@ -359,7 +359,7 @@ def run_live():
     import filecmp
     import shutil
     import tempfile
-    S = {"link": None, "settings": None, "snapped": False, "spices_dir": None, "settings_before": None,
+    S = {"link": None, "target": None, "unloaded": False, "settings": None, "snapped": False, "spices_dir": None, "settings_before": None,
          "runtime_snap": [], "snap_root": None, "enabled_before": None, "entries": [],
          "main_done": False, "tail_done": False, "acts": []}
 
@@ -447,19 +447,30 @@ def run_live():
             # runtime data are put back too. It must not be running while they
             # change, so ReloadXlet is split in two — unload (deleteConfig false,
             # reload true, as extension.reloadExtension() does), restore, load.
-            if files_differ():
+            if S["unloaded"] or files_differ():
                 unload_js = (f"(function(){{ const E = imports.ui.extension; E.unloadExtension('{uuid}', E.Type.APPLET, false, true);"
                              f" return !E.getExtension('{uuid}'); }})()")
                 load_js = (f"(function(){{ const E = imports.ui.extension; imports.ui.main._addXletDirectoriesToSearchPath();"
-                           f" E.loadExtension('{uuid}', E.Type.APPLET); return true; }})()")
+                           f" if (!E.getExtension('{uuid}')) E.loadExtension('{uuid}', E.Type.APPLET); return true; }})()")
                 try:
-                    ok, out = ev(unload_js)
-                    if not (ok and out is True):
-                        fail(f"could not unload the owner's instance to restore its files ({out}); nothing restored")
-                    else:
+                    # S["unloaded"] means "we may have unloaded the owner's instance and not
+                    # loaded it again": set BEFORE the unload call, so a signal that lands
+                    # mid-way leaves it set and the late undo still reloads (load_js only
+                    # loads when the extension is not there, so it is safe either way).
+                    unloaded_ok = S["unloaded"]
+                    if not unloaded_ok:
+                        S["unloaded"] = True
+                        ok, out = ev(unload_js)
+                        unloaded_ok = ok and out is True
+                        if not unloaded_ok:
+                            S["unloaded"] = False
+                            fail(f"could not unload the owner's instance to restore its files ({out}); nothing restored")
+                    if unloaded_ok:
                         restored = restore_snapshots()
                         ok, out = ev(load_js)
-                        if not (ok and out is True):
+                        if ok and out is True:
+                            S["unloaded"] = False
+                        else:
                             fail(f"reloading the owner's instance after the restore failed ({out}); ReloadXlet by hand")
                         time.sleep(opts["wait"])
                         ok, n = ev(f"imports.ui.appletManager.getRunningInstancesForUuid('{uuid}').length")
@@ -480,7 +491,8 @@ def run_live():
             else:
                 r["settingsRestored"] = []
                 note("settings: unchanged (owner's instance)")
-        S["main_done"] = True
+        # Not done while the owner's instance may still be unloaded: the late undo tries again.
+        S["main_done"] = not S["unloaded"]
 
     def undo_tail():
         """Drop the runtime backup, and the symlink when --uninstall says so."""
@@ -494,7 +506,7 @@ def run_live():
                 note(f"runtime snapshot kept at {snap_root} (the restore did not happen)")
                 say(f"runtime snapshot kept at {snap_root}")
         link = S["link"]
-        if opts["uninstall"] and link is not None and link.is_symlink():
+        if opts["uninstall"] and link is not None and link.is_symlink() and link.resolve() == S["target"]:
             link.unlink()
             note(f"removed symlink {link}")
         S["tail_done"] = True
@@ -534,7 +546,6 @@ def run_live():
 
     # 1. install (symlink)
     link = USER_APPLETS_DIR / uuid
-    S["link"] = link
     target = app.applet_dir.resolve()
     if link.is_symlink():
         if link.resolve() != target:
@@ -556,6 +567,11 @@ def run_live():
         link.symlink_to(target)
         log.append(f"created symlink {link} -> {target}")
         r["installed"] = "symlink"
+    # Only now is the link ours to remove: every branch above that refuses it
+    # (a foreign link under --no-install, a real directory, no link under
+    # --no-install) has returned. undo_tail() removes it only while it still
+    # points at the repo (2026-12-20: it once unlinked one the run had refused).
+    S["link"], S["target"] = link, target
 
     # 2. on a panel? Snapshot the settings files first: Cinnamon keeps
     #    ~/.config/cinnamon/spices/<uuid>/*.json across removal, and this run's

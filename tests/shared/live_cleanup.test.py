@@ -51,7 +51,20 @@ def fake_cinnamon(applet_path: str):
             inv.return_value(GLib.Variant("(v)", [GLib.Variant("s", "6.8.test")]))
         elif method == "Eval":
             script = params.unpack()[0]
-            if "SPICES_WRITE" in script:
+            if "unloadExtension" in script:
+                out = "true"
+            elif "E.loadExtension(" in script:
+                pidf = os.environ.get("FAKE_KILL_ON_LOAD")
+                if pidf and not Path(pidf + ".done").exists():
+                    # A signal lands at the first load request, which is then lost: the
+                    # instance was unloaded and the files are already restored by now.
+                    Path(pidf + ".done").write_text("x")
+                    os.kill(int(Path(pidf).read_text()), signal.SIGTERM)
+                else:
+                    with open(os.environ["FAKE_LOADS"], "a") as fh:
+                        fh.write("load\n")
+                out = "true"
+            elif "SPICES_WRITE" in script:
                 d = Path.home() / ".config" / "cinnamon" / "spices" / UUID
                 d.mkdir(parents=True, exist_ok=True)
                 (d / f"{UUID}.json").write_text('{"leak": 1}')
@@ -85,27 +98,38 @@ def scenario(name: str, group: str):
     existing = f"panel1:right:0:{UUID}:7"
     cs.set_boolean("development-tools", True)
     cs.set_strv("panels-enabled", ["1:0:bottom"])
-    cs.set_strv("enabled-applets", [existing] if name == "existing-term" else [])
+    cs.set_strv("enabled-applets", [existing] if name in ("existing-term", "existing-unload-term") else [])
     Gio.Settings.sync()
     spices = home / ".config" / "cinnamon" / "spices" / UUID
-    if name == "existing-term":
+    applets = home / ".local" / "share" / "cinnamon" / "applets"
+    elsewhere = Path(group) / "elsewhere"
+    if name == "foreign-link":                       # the owner's own link to somewhere else
+        elsewhere.mkdir()
+        applets.mkdir(parents=True)
+        (applets / UUID).symlink_to(elsewhere)
+    if name in ("existing-term", "existing-unload-term"):
         spices.mkdir(parents=True)
         (spices / f"{UUID}.json").write_text('{"orig": 1}')
     applet_path = str(Path(group) / "fakeapp" / "files" / UUID)
-    env = {**os.environ, "FAKE_FAIL_RELOAD": "1" if name == "reloadfail" else ""}
+    pidfile, loads = Path(group) / f"{name}.pid", Path(group) / f"{name}.loads"
+    env = {**os.environ, "FAKE_FAIL_RELOAD": "1" if name == "reloadfail" else "", "FAKE_LOADS": str(loads),
+           "FAKE_KILL_ON_LOAD": str(pidfile) if name == "existing-unload-term" else ""}
     fake = subprocess.Popen([sys.executable, str(HERE), "--fake", applet_path], env=env, stderr=subprocess.DEVNULL)
     time.sleep(1.0)
     cmd = [sys.executable, str(Path(group) / "cinnamon-tools" / "harness" / "run.py"), UUID, "--live", "--wait", "1",
            "--eval", "SPICES_WRITE"]
     if name in ("term", "reloadfail", "normal"):
         cmd.append("--uninstall")
-    if name == "existing-term":
+    if name in ("existing-term", "existing-unload-term"):
         cmd.append("--use-existing")
+    if name == "foreign-link":
+        cmd += ["--no-install", "--uninstall"]
     if name in ("term", "term-keep-link", "existing-term"):
         cmd += ["--eval", "sleep 30"]
     outfile = Path(group) / f"{name}.out"
     with open(outfile, "w") as fh:
         run = subprocess.Popen(cmd, stdout=fh, stderr=subprocess.STDOUT, cwd=group)
+        pidfile.write_text(str(run.pid))
         if name in ("term", "term-keep-link", "existing-term"):
             deadline = time.time() + 30
             while time.time() < deadline and "eval ok   SPICES_WRITE" not in outfile.read_text():
@@ -121,7 +145,9 @@ def scenario(name: str, group: str):
     print(json.dumps({
         "exit": code,
         "enabled": enabled,
-        "symlink": (home / ".local/share/cinnamon/applets" / UUID).is_symlink(),
+        "symlink": (applets / UUID).is_symlink(),
+        "linkTarget": str((applets / UUID).resolve()) if (applets / UUID).is_symlink() else None,
+        "loads": loads.read_text().count("load") if loads.exists() else 0,
         "spicesDir": spices.is_dir(),
         "spicesFiles": {f.name: f.read_text() for f in spices.glob("*.json")} if spices.is_dir() else None,
         "live": result["live"],
@@ -225,6 +251,20 @@ eq(o["enabled"], [existing], "the instance is still on the panel, unchanged")
 eq(o["spicesFiles"], {UUID + ".json": '{"orig": 1}'}, "the settings file is back as it was")
 late = o["live"].get("cleanupLate", {"did": []})
 ok(any("loaded again" in a for a in late["did"]), "unloaded, restored, loaded again")
+
+test("--no-install --uninstall with a link that points elsewhere: the run refuses it and leaves it alone")
+o = run_scenario("foreign-link")
+eq(o["exit"], 1, "the run fails")
+ok("points at" in o["output"], "because the link is not the repo's")
+eq((o["symlink"], o["linkTarget"]), (True, str(group / "elsewhere")), "the link is still there and unchanged")
+
+test("--use-existing, a signal while its instance is unloaded and the files are back: the late cleanup loads it again, once")
+o = run_scenario("existing-unload-term")
+eq(o["exit"], 143, "exit 143")
+eq(o["loads"], 1, "the instance was loaded again, once")
+eq(o["enabled"], [existing], "still on the panel")
+eq(o["spicesFiles"], {UUID + ".json": '{"orig": 1}'}, "the settings file is back as it was")
+ok(any("loaded again" in a for a in o["live"].get("cleanupLate", {"did": []})["did"]), "cleanupLate says it loaded again")
 
 print(f"    {failures} failure(s)" if failures else "    all ok")
 tmp.cleanup()
