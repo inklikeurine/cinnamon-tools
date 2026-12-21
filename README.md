@@ -122,8 +122,8 @@ Cinnamon desktop, and all it does, is listed in every applet's `AGENTS.md`
 under "The live check". In short: it links the applet's folder into
 `~/.local/share/cinnamon/applets/`, adds it to a panel if it isn't on one,
 reloads it, runs the checks in `tests/harness.json` inside Cinnamon, reads
-the error log, and puts the panel, the applet's settings and the wallpaper
-settings back the way they were. It never restarts Cinnamon.
+the error log, and puts the panel, the applet's settings and the wallpaper and
+slideshow settings back the way they were. It never restarts Cinnamon.
 
 It proves the applet loads, runs without errors, and does what the checks
 assert. It does **not** prove the applet looks right; a person checks that.

@@ -2,8 +2,9 @@
 
 A live check can change settings outside the applet's own files: Wallshift's
 evals rewrite org.cinnamon.desktop.background (the wallpaper, and on 6.8
-picture-uri-list and background-mode), which would leave the owner's desktop
-showing a test picture. run.py snapshots the schemas named in
+picture-uri-list and background-mode) and, on 6.6, the slideshow switch in
+org.cinnamon.desktop.background.slideshow, which would leave the owner's
+desktop showing a test picture or with its slideshow turned off. run.py snapshots the schemas named in
 DEFAULT_SCHEMAS, harness.json "gsettingsSnapshot" and --gsettings-snapshot
 before the run and puts them back afterwards.
 
@@ -19,7 +20,10 @@ from __future__ import annotations
 from gi.repository import Gio
 
 # Always snapshotted by a live check: nothing an applet should leave behind.
-DEFAULT_SCHEMAS = ["org.cinnamon.desktop.background"]
+# The slideshow schema holds the global slideshow switch that 6.6 still uses
+# (slideshow-enabled; on 6.8 the per-monitor state is in picture-uri-list, but
+# the schema and its keys are still installed, so it is harmless there).
+DEFAULT_SCHEMAS = ["org.cinnamon.desktop.background", "org.cinnamon.desktop.background.slideshow"]
 
 
 def snapshot(schema_ids):

@@ -44,9 +44,10 @@ running Cinnamon session. Standard library + PyGObject (Gio) only.
                  a gsettings schema id to snapshot before the live run and restore after
                  it (whatever happens: failure, crash, Ctrl-C, SIGTERM; result.json is still written), like the settings
                  files; repeatable, or "gsettingsSnapshot" in harness.json. Added to the
-                 built-in org.cinnamon.desktop.background (the wallpaper: every key the
+                 built-ins org.cinnamon.desktop.background (the wallpaper: every key the
                  installed schema has, so 6.8's picture-uri-list and background-mode
-                 too), which is always on (2026-12-20). Not restored with --keep
+                 too) and org.cinnamon.desktop.background.slideshow (6.6's slideshow
+                 switch), which are always on (2026-12-20). Not restored with --keep
   --use-existing run the pre/eval/post expressions against an instance that is
                  ALREADY on a panel (the owner's). Off by default: the harness
                  then refuses, because evals toggle state, clear lists and write

@@ -72,6 +72,7 @@ ok(all(v is None for v in snap[SID].values()), "an untouched schema has no user 
 eq(gs.snapshot(["org.example.not-installed", SID]).keys(), {SID}, "a schema that is not installed is skipped")
 eq(gs.snapshot([SID, SID]).keys(), {SID}, "a repeated schema id is taken once")
 ok("org.cinnamon.desktop.background" in gs.DEFAULT_SCHEMAS, "the wallpaper schema is always on")
+ok("org.cinnamon.desktop.background.slideshow" in gs.DEFAULT_SCHEMAS, "the slideshow schema is always on")
 
 test("nothing changed: nothing differs, nothing is written")
 ok(not gs.differs(snap), "differs() is false")
