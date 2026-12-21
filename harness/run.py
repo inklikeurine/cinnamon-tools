@@ -4,7 +4,7 @@ running Cinnamon session. Standard library + PyGObject (Gio) only.
 
     python3 ../cinnamon-tools/harness/run.py <uuid> [--tests] [--live] [--spec]
         [--wait <seconds>] [--pre '<js>']... [--eval '<js expr>']... [--post '<js>']... [--screenshot]
-        [--panel <id>] [--keep] [--no-install] [--uninstall] [--suite <name>]
+        [--panel <id>] [--keep] [--no-install] [--uninstall] [--suite <name>] [--gsettings-snapshot <schema>]...
     python3 ../cinnamon-tools/harness/run.py shared [--tests] [--suite <name>]
 
   --tests        run <applet>/tests/*.test.js under cjs and *.test.py under
@@ -40,6 +40,13 @@ running Cinnamon session. Standard library + PyGObject (Gio) only.
                  ~/.cache/<name>); repeatable, or "runtimeDirs" in harness.json. Snapshotted
                  before the live run and put back after the instance is removed, like the
                  settings files, so test records never reach the owner's next instance
+  --gsettings-snapshot
+                 a gsettings schema id to snapshot before the live run and restore after
+                 it (whatever happens: failure, crash, Ctrl-C, SIGTERM; result.json is still written), like the settings
+                 files; repeatable, or "gsettingsSnapshot" in harness.json. Added to the
+                 built-in org.cinnamon.desktop.background (the wallpaper: every key the
+                 installed schema has, so 6.8's picture-uri-list and background-mode
+                 too), which is always on (2026-12-20). Not restored with --keep
   --use-existing run the pre/eval/post expressions against an instance that is
                  ALREADY on a panel (the owner's). Off by default: the harness
                  then refuses, because evals toggle state, clear lists and write
@@ -72,6 +79,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -80,6 +88,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
 from lib.applet import TOOLS, PYTHON, GROUP_ROOT, USER_APPLETS_DIR, UUID_SUFFIX, Applet, load_json, tree_sha256  # noqa: E402
+from lib import gsettings_snapshot as gsnap  # noqa: E402
 from lib.shared import SHARED_DIR, SharedError, stage  # noqa: E402
 
 HARNESS_DIR = Path(__file__).resolve().parent
@@ -107,7 +116,7 @@ XSESSION_ERRORS = cinnamon_log_path()
 # ---------------------------------------------------------------------------
 argv = sys.argv[1:]
 opts = {"tests": False, "live": False, "spec": False, "wait": None, "evals": [], "pre": [], "post": [], "screenshot": None,
-        "panel": None, "keep": False, "install": True, "uninstall": False, "suite": None, "use_existing": False, "runtime_dirs": []}
+        "panel": None, "keep": False, "install": True, "uninstall": False, "suite": None, "use_existing": False, "runtime_dirs": [], "gsettings": []}
 uuid = None
 
 
@@ -143,6 +152,7 @@ while i < len(argv):
     elif a == "--no-reset-imports": opts["no_reset_imports"] = True
     elif a == "--use-existing": opts["use_existing"] = True
     elif a == "--runtime-dir": opts["runtime_dirs"].append(nxt())
+    elif a == "--gsettings-snapshot": opts["gsettings"].append(nxt())
     elif a.startswith("--"): usage(f"unknown option {a}")
     elif uuid: usage("only one uuid")
     else: uuid = a
@@ -203,6 +213,8 @@ if opts["spec"]:
         opts["post"] = [str(e) for e in spec["post"]]
     if not opts["runtime_dirs"] and isinstance(spec.get("runtimeDirs"), list):
         opts["runtime_dirs"] = [str(d) for d in spec["runtimeDirs"]]
+    if not opts["gsettings"] and isinstance(spec.get("gsettingsSnapshot"), list):
+        opts["gsettings"] = [str(s) for s in spec["gsettingsSnapshot"]]
     if opts["screenshot"] is None and spec.get("screenshot") is not None:
         opts["screenshot"] = bool(spec["screenshot"])
 if not opts["tests"] and not opts["live"]:
@@ -223,6 +235,7 @@ result = {
     "pass": False,
 }
 failures: list[str] = []
+gsettings_snap = None    # what a live run must put back in dconf; None once it has (or when there is none)
 
 
 def say(msg: str):
@@ -278,7 +291,25 @@ def run_tests():
 # ---------------------------------------------------------------------------
 # live check
 # ---------------------------------------------------------------------------
+def restore_gsettings() -> list[str]:
+    """Put the snapshotted gsettings schemas back and say which keys that took.
+    The snapshot is dropped only once the restore has run through, so an
+    exception or a signal part-way leaves it for the next caller (the finally
+    at the bottom) to retry; after a completed restore a second call is a no-op.
+    A key that can't be put back fails the run. Needs a running instance to be
+    gone first, like the files."""
+    global gsettings_snap
+    if not gsettings_snap:
+        return []
+    restored, problems = gsnap.restore(gsettings_snap)
+    gsettings_snap = None
+    for msg in problems:
+        failures.append("gsettings restore: " + msg)
+    return ["gsettings " + m for m in restored]
+
+
 def run_live():
+    global gsettings_snap
     from gi.repository import Gio, GLib  # noqa: E402  (PyGObject is on Mint by default)
     from lib.screenshot import AreaScreenshot  # noqa: E402
 
@@ -371,6 +402,12 @@ def run_live():
             runtime_snap.append((rt_dir, True, backup))
         else:
             runtime_snap.append((rt_dir, False, None))
+    # And the gsettings schemas the run may change outside the applet's files
+    # (the wallpaper, say); lib/gsettings_snapshot.py. Taken before anything
+    # below can touch them, and put back by restore_snapshots() or, when the
+    # run ends early, by the finally at the bottom of this file.
+    gsettings_snap = gsnap.snapshot(gsnap.DEFAULT_SCHEMAS + opts["gsettings"])
+    r["gsettingsSnapshot"] = {sid: len(keys) for sid, keys in gsettings_snap.items()}
     r["runtimeSnapshot"] = [str(t) + (" (existed)" if e else " (absent)") for t, e, _ in runtime_snap]
     enabled_before = settings.get_strv("enabled-applets")
     entries = [e for e in enabled_before if e.split(":")[3] == uuid] if enabled_before else []
@@ -584,7 +621,7 @@ def run_live():
         r["screenshots"] = shots
 
     # 9. restore, then the post-removal evals
-    def snapshots_differ() -> bool:
+    def files_differ() -> bool:
         """True if a settings file or a runtime directory no longer matches its snapshot."""
         now = {f.name: f.read_bytes() for f in spices_dir.glob("*.json")} if spices_dir.is_dir() else None
         if (now or {}) != (settings_before or {}):
@@ -631,7 +668,7 @@ def run_live():
                 restored.append(f"restored {rt_dir}")
             else:
                 restored.append(f"removed {rt_dir} (did not exist before)")
-        return restored
+        return restored + restore_gsettings()
 
     removed = r["addedToPanel"] and (not opts["keep"] or opts["uninstall"])
     if removed:
@@ -654,7 +691,7 @@ def run_live():
         # runtime data are put back too. It must not be running while they
         # change, so ReloadXlet is split in two — unload (deleteConfig false,
         # reload true, as extension.reloadExtension() does), restore, load.
-        if snapshots_differ():
+        if files_differ():
             unload_js = (f"(function(){{ const E = imports.ui.extension; E.unloadExtension('{uuid}', E.Type.APPLET, false, true);"
                          f" return !E.getExtension('{uuid}'); }})()")
             load_js = (f"(function(){{ const E = imports.ui.extension; imports.ui.main._addXletDirectoriesToSearchPath();"
@@ -677,6 +714,13 @@ def run_live():
                     say("owner's settings/runtime files put back as found (instance unloaded meanwhile): " + ", ".join(restored))
             except GLib.Error as e:
                 fail(f"restoring the owner's instance failed: {e.message}")
+        elif gsettings_snap and gsnap.differs(gsettings_snap):
+            # Only dconf differs (the wallpaper): the applet has no files of its
+            # own to protect from its teardown, so no unload/reload cycle.
+            restored = restore_gsettings()
+            r["settingsRestored"] = restored
+            log.append("owner's instance left running, gsettings put back: " + ", ".join(restored))
+            say("gsettings put back as found: " + ", ".join(restored))
         else:
             r["settingsRestored"] = []
             log.append("settings: unchanged (owner's instance)")
@@ -719,14 +763,45 @@ def run_live():
 # ---------------------------------------------------------------------------
 if opts["tests"]:
     run_tests()
+interrupted = None      # exit code to use once a signal's cleanup is done
 if opts["live"]:
+    # A failed, crashed or interrupted live run still puts the gsettings back
+    # (the owner's wallpaper) and still writes result.json: SIGTERM becomes an
+    # exit that is caught below, and once one signal has come, further SIGINT/
+    # SIGTERM are ignored so the restore can't be cut short.
+
+    def ignore_signals():
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+
+    def on_sigterm(_s, _f):
+        ignore_signals()
+        sys.exit(143)
+
+    signal.signal(signal.SIGTERM, on_sigterm)
     try:
         run_live()
+    except (KeyboardInterrupt, SystemExit) as e:
+        ignore_signals()
+        interrupted = 130 if isinstance(e, KeyboardInterrupt) else (e.code if isinstance(e.code, int) else 1)
+        failures.append(f"live check interrupted ({type(e).__name__})")
+        result["live"]["pass"] = False
+        result["live"]["ran"] = True
+        result["live"]["interrupted"] = type(e).__name__
     except Exception as e:  # noqa: BLE001 — a harness crash is a FAIL, not a traceback-only exit
         failures.append(f"live check crashed: {type(e).__name__}: {e}")
         result["live"]["pass"] = False
         result["live"]["ran"] = True
         result["live"]["crash"] = repr(e)
+    finally:
+        if gsettings_snap and not opts["keep"]:
+            try:
+                late = restore_gsettings()
+                result["live"]["gsettingsRestoredLate"] = late
+                if late:
+                    say("gsettings put back after an early end: " + ", ".join(late))
+            except Exception as e:  # noqa: BLE001 — still write result.json; the snapshot is kept in memory only
+                failures.append(f"gsettings restore after an early end failed: {type(e).__name__}: {e}")
 
 result["pass"] = not failures and (not opts["tests"] or result["tests"].get("pass")) and (not opts["live"] or result["live"].get("pass"))
 result["failures"] = failures
@@ -736,4 +811,4 @@ say(("PASS" if result["pass"] else "FAIL") + f" {uuid} v{result['version']} — 
     f" → {app.out_dir.relative_to(GROUP_ROOT)}/result.json")
 for fmsg in failures:
     say("  - " + fmsg)
-sys.exit(0 if result["pass"] else 1)
+sys.exit(interrupted if interrupted is not None else 0 if result["pass"] else 1)
