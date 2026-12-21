@@ -4,7 +4,7 @@ running Cinnamon session. Standard library + PyGObject (Gio) only.
 
     python3 ../cinnamon-tools/harness/run.py <uuid> [--tests] [--live] [--spec]
         [--wait <seconds>] [--pre '<js>']... [--eval '<js expr>']... [--post '<js>']... [--screenshot]
-        [--panel <id>] [--keep] [--no-install] [--uninstall] [--suite <name>]
+        [--panel <id>] [--keep] [--no-install] [--uninstall] [--suite <name>] [--gsettings-snapshot <schema>]...
     python3 ../cinnamon-tools/harness/run.py shared [--tests] [--suite <name>]
 
   --tests        run <applet>/tests/*.test.js under cjs and *.test.py under
@@ -40,6 +40,13 @@ running Cinnamon session. Standard library + PyGObject (Gio) only.
                  ~/.cache/<name>); repeatable, or "runtimeDirs" in harness.json. Snapshotted
                  before the live run and put back after the instance is removed, like the
                  settings files, so test records never reach the owner's next instance
+  --gsettings-snapshot
+                 a gsettings schema id to snapshot before the live run and restore after
+                 it (whatever happens: failure, crash, Ctrl-C, SIGTERM; result.json is still written), like the settings
+                 files; repeatable, or "gsettingsSnapshot" in harness.json. Added to the
+                 built-in org.cinnamon.desktop.background (the wallpaper: every key the
+                 installed schema has, so 6.8's picture-uri-list and background-mode
+                 too), which is always on (2026-12-20). Not restored with --keep
   --use-existing run the pre/eval/post expressions against an instance that is
                  ALREADY on a panel (the owner's). Off by default: the harness
                  then refuses, because evals toggle state, clear lists and write
@@ -47,6 +54,11 @@ running Cinnamon session. Standard library + PyGObject (Gio) only.
                  Afterwards its settings files and runtime dirs are restored like a
                  harness instance's: unload, restore, load (2026-10-12). Read the
                  spec first: an eval can still assume a fresh, empty instance
+                 A live run that fails, ends early, crashes or is interrupted (SIGTERM,
+                 Ctrl-C) undoes its setup the same way: the instance it added leaves the
+                 panel, settings files, runtime dirs and gsettings go back, and --uninstall
+                 removes the symlink. What that late cleanup did is result.json ->
+                 live.cleanupLate; after a normal run there is none (2026-12-20)
   --no-install   do not create/repoint the symlink (fail if not installed)
   --uninstall    after the run, remove the instance this run added AND the symlink
   --suite        run only tests/<uuid>/<name>.test.js|.py
@@ -72,6 +84,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -80,6 +93,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
 from lib.applet import TOOLS, PYTHON, GROUP_ROOT, USER_APPLETS_DIR, UUID_SUFFIX, Applet, load_json, tree_sha256  # noqa: E402
+from lib import gsettings_snapshot as gsnap  # noqa: E402
 from lib.shared import SHARED_DIR, SharedError, stage  # noqa: E402
 
 HARNESS_DIR = Path(__file__).resolve().parent
@@ -107,7 +121,7 @@ XSESSION_ERRORS = cinnamon_log_path()
 # ---------------------------------------------------------------------------
 argv = sys.argv[1:]
 opts = {"tests": False, "live": False, "spec": False, "wait": None, "evals": [], "pre": [], "post": [], "screenshot": None,
-        "panel": None, "keep": False, "install": True, "uninstall": False, "suite": None, "use_existing": False, "runtime_dirs": []}
+        "panel": None, "keep": False, "install": True, "uninstall": False, "suite": None, "use_existing": False, "runtime_dirs": [], "gsettings": []}
 uuid = None
 
 
@@ -143,6 +157,7 @@ while i < len(argv):
     elif a == "--no-reset-imports": opts["no_reset_imports"] = True
     elif a == "--use-existing": opts["use_existing"] = True
     elif a == "--runtime-dir": opts["runtime_dirs"].append(nxt())
+    elif a == "--gsettings-snapshot": opts["gsettings"].append(nxt())
     elif a.startswith("--"): usage(f"unknown option {a}")
     elif uuid: usage("only one uuid")
     else: uuid = a
@@ -203,6 +218,8 @@ if opts["spec"]:
         opts["post"] = [str(e) for e in spec["post"]]
     if not opts["runtime_dirs"] and isinstance(spec.get("runtimeDirs"), list):
         opts["runtime_dirs"] = [str(d) for d in spec["runtimeDirs"]]
+    if not opts["gsettings"] and isinstance(spec.get("gsettingsSnapshot"), list):
+        opts["gsettings"] = [str(s) for s in spec["gsettingsSnapshot"]]
     if opts["screenshot"] is None and spec.get("screenshot") is not None:
         opts["screenshot"] = bool(spec["screenshot"])
 if not opts["tests"] and not opts["live"]:
@@ -223,6 +240,8 @@ result = {
     "pass": False,
 }
 failures: list[str] = []
+late_undo_hook = None    # set by run_live: what the finally calls to undo a run that did not finish
+gsettings_snap = None    # what a live run must put back in dconf; None once it has (or when there is none)
 
 
 def say(msg: str):
@@ -278,7 +297,25 @@ def run_tests():
 # ---------------------------------------------------------------------------
 # live check
 # ---------------------------------------------------------------------------
+def restore_gsettings() -> list[str]:
+    """Put the snapshotted gsettings schemas back and say which keys that took.
+    The snapshot is dropped only once the restore has run through, so an
+    exception or a signal part-way leaves it for the next caller (the finally
+    at the bottom) to retry; after a completed restore a second call is a no-op.
+    A key that can't be put back fails the run. Needs a running instance to be
+    gone first, like the files."""
+    global gsettings_snap
+    if not gsettings_snap:
+        return []
+    restored, problems = gsnap.restore(gsettings_snap)
+    gsettings_snap = None
+    for msg in problems:
+        failures.append("gsettings restore: " + msg)
+    return ["gsettings " + m for m in restored]
+
+
 def run_live():
+    global gsettings_snap, late_undo_hook
     from gi.repository import Gio, GLib  # noqa: E402  (PyGObject is on Mint by default)
     from lib.screenshot import AreaScreenshot  # noqa: E402
 
@@ -312,6 +349,186 @@ def run_live():
         except ValueError:
             return ok, out
 
+    # Undo. Everything this run sets up (instance on the panel, settings files,
+    # runtime dirs, gsettings, optionally the symlink) is put back by undo_main()
+    # and undo_tail(), each at most once. Step 9 calls them on a normal run; a run
+    # that returns early, crashes or is interrupted gets them from late_undo(),
+    # which the finally at the bottom of this file calls (2026-12-20: after a
+    # SIGTERM the applet used to stay on the panel with its settings dir).
+    # S holds what the setup has established so far, so they work from any stage.
+    import filecmp
+    import shutil
+    import tempfile
+    S = {"link": None, "target": None, "unloaded": False, "settings": None, "snapped": False, "spices_dir": None, "settings_before": None,
+         "runtime_snap": [], "snap_root": None, "enabled_before": None, "entries": [],
+         "main_done": False, "tail_done": False, "acts": []}
+
+    def note(msg: str):
+        log.append(msg)
+        S["acts"].append(msg)
+
+    def files_differ() -> bool:
+        """True if a settings file or a runtime directory no longer matches its snapshot."""
+        spices_dir, settings_before = S["spices_dir"], S["settings_before"]
+        now = {f.name: f.read_bytes() for f in spices_dir.glob("*.json")} if spices_dir.is_dir() else None
+        if (now or {}) != (settings_before or {}):
+            return True
+        for rt_dir, existed, backup in S["runtime_snap"]:
+            if rt_dir.exists() != existed:
+                return True
+            if existed:
+                cmp = filecmp.dircmp(rt_dir, backup)
+                pending = [cmp]
+                while pending:
+                    c = pending.pop()
+                    if c.left_only or c.right_only or c.funny_files or \
+                            filecmp.cmpfiles(c.left, c.right, c.common_files, shallow=False)[1:] != ([], []):
+                        return True
+                    pending.extend(c.subdirs.values())
+        return False
+
+    def restore_snapshots() -> list[str]:
+        """Put the settings files and runtime directories back exactly as found.
+        Nothing may be running on them: an instance's teardown flushes pending
+        writes over a restored file."""
+        spices_dir, settings_before = S["spices_dir"], S["settings_before"]
+        restored = []
+        if spices_dir.is_dir():
+            for f in spices_dir.glob("*.json"):
+                if settings_before is None or f.name not in settings_before:
+                    f.unlink()
+                    restored.append(f"removed {f.name}")
+        if settings_before:
+            spices_dir.mkdir(parents=True, exist_ok=True)
+            for name, data in settings_before.items():
+                target = spices_dir / name
+                if not target.exists() or target.read_bytes() != data:
+                    target.write_bytes(data)
+                    restored.append(f"restored {name}")
+        if settings_before is None and spices_dir.is_dir() and not any(spices_dir.iterdir()):
+            spices_dir.rmdir()
+            restored.append("removed the settings directory (did not exist before)")
+        for rt_dir, existed, backup in S["runtime_snap"]:
+            if rt_dir.exists():
+                shutil.rmtree(rt_dir)
+            if existed:
+                shutil.copytree(backup, rt_dir, symlinks=True)
+                restored.append(f"restored {rt_dir}")
+            else:
+                restored.append(f"removed {rt_dir} (did not exist before)")
+        return restored + restore_gsettings()
+
+    def undo_main():
+        """Take the instance this run added off the panel and put the settings
+        files, runtime dirs and gsettings back; or, for an instance that was
+        already there (--use-existing), put them back around an unload/load.
+        Does nothing once done, or if the run never got as far as the snapshots."""
+        if S["main_done"] or not S["snapped"]:
+            return
+        settings, entries = S["settings"], S["entries"]
+        removed = r["addedToPanel"] and (not opts["keep"] or opts["uninstall"])
+        if removed:
+            settings.set_strv("enabled-applets", S["enabled_before"])
+            Gio.Settings.sync()
+            note("restored enabled-applets")
+            say(f"removed {uuid} from panel {r['panel']} again (use --keep to leave it)")
+            if opts["post"]:
+                time.sleep(1.5)   # let appletManager unload it before we look
+            else:
+                time.sleep(1.0)
+            # The instance is gone, so nothing watches the files any more.
+            restored = restore_snapshots()
+            r["settingsRestored"] = restored
+            note("settings: " + (", ".join(restored) if restored else "unchanged"))
+            if restored:
+                say("settings/runtime files put back as found: " + ", ".join(restored))
+        elif not r["addedToPanel"] and entries:
+            # The owner's instance (--use-existing, 2026-10-12): its settings and
+            # runtime data are put back too. It must not be running while they
+            # change, so ReloadXlet is split in two — unload (deleteConfig false,
+            # reload true, as extension.reloadExtension() does), restore, load.
+            if S["unloaded"] or files_differ():
+                unload_js = (f"(function(){{ const E = imports.ui.extension; E.unloadExtension('{uuid}', E.Type.APPLET, false, true);"
+                             f" return !E.getExtension('{uuid}'); }})()")
+                load_js = (f"(function(){{ const E = imports.ui.extension; imports.ui.main._addXletDirectoriesToSearchPath();"
+                           f" if (!E.getExtension('{uuid}')) E.loadExtension('{uuid}', E.Type.APPLET); return true; }})()")
+                try:
+                    # S["unloaded"] means "we may have unloaded the owner's instance and not
+                    # loaded it again": set BEFORE the unload call, so a signal that lands
+                    # mid-way leaves it set and the late undo still reloads (load_js only
+                    # loads when the extension is not there, so it is safe either way).
+                    unloaded_ok = S["unloaded"]
+                    if not unloaded_ok:
+                        S["unloaded"] = True
+                        ok, out = ev(unload_js)
+                        unloaded_ok = ok and out is True
+                        if not unloaded_ok:
+                            S["unloaded"] = False
+                            fail(f"could not unload the owner's instance to restore its files ({out}); nothing restored")
+                    if unloaded_ok:
+                        restored = restore_snapshots()
+                        ok, out = ev(load_js)
+                        if ok and out is True:
+                            S["unloaded"] = False
+                        else:
+                            fail(f"reloading the owner's instance after the restore failed ({out}); ReloadXlet by hand")
+                        time.sleep(opts["wait"])
+                        ok, n = ev(f"imports.ui.appletManager.getRunningInstancesForUuid('{uuid}').length")
+                        if n != len(entries):
+                            fail(f"after the restore {n} instance(s) are running, expected {len(entries)}")
+                        r["settingsRestored"] = restored
+                        note("owner's instance unloaded, settings/runtime restored, loaded again: " + ", ".join(restored))
+                        say("owner's settings/runtime files put back as found (instance unloaded meanwhile): " + ", ".join(restored))
+                except GLib.Error as e:
+                    fail(f"restoring the owner's instance failed: {e.message}")
+            elif gsettings_snap and gsnap.differs(gsettings_snap):
+                # Only dconf differs (the wallpaper): the applet has no files of its
+                # own to protect from its teardown, so no unload/reload cycle.
+                restored = restore_gsettings()
+                r["settingsRestored"] = restored
+                note("owner's instance left running, gsettings put back: " + ", ".join(restored))
+                say("gsettings put back as found: " + ", ".join(restored))
+            else:
+                r["settingsRestored"] = []
+                note("settings: unchanged (owner's instance)")
+        # Not done while the owner's instance may still be unloaded: the late undo tries again.
+        S["main_done"] = not S["unloaded"]
+
+    def undo_tail():
+        """Drop the runtime backup, and the symlink when --uninstall says so."""
+        if S["tail_done"]:
+            return
+        snap_root = S["snap_root"]
+        if snap_root is not None:
+            if r["pass"] or "settingsRestored" in r:
+                shutil.rmtree(snap_root, ignore_errors=True)
+            else:
+                note(f"runtime snapshot kept at {snap_root} (the restore did not happen)")
+                say(f"runtime snapshot kept at {snap_root}")
+        link = S["link"]
+        if opts["uninstall"] and link is not None and link.is_symlink() and link.resolve() == S["target"]:
+            link.unlink()
+            note(f"removed symlink {link}")
+        S["tail_done"] = True
+
+    def late_undo(why: str):
+        """The finally's entry point: whatever the normal path did not get to
+        (it ended early, crashed, or was interrupted), done now, and recorded
+        in result.json as live.cleanupLate. Nothing happens after a normal run."""
+        if S["main_done"] and S["tail_done"]:
+            return
+        n0 = len(S["acts"])
+        try:
+            undo_main()
+            undo_tail()
+        finally:
+            r["cleanupLate"] = {"why": why, "did": S["acts"][n0:], "mainDone": S["main_done"], "tailDone": S["tail_done"]}
+            if S["acts"][n0:]:
+                say("late cleanup: " + "; ".join(S["acts"][n0:]))
+            (app.out_dir / "live.log").write_text("\n".join(log) + "\n")
+
+    late_undo_hook = late_undo
+
     # 0. session sanity
     try:
         cinnamon_version = bus.call_sync("org.Cinnamon", "/org/Cinnamon", "org.freedesktop.DBus.Properties", "Get",
@@ -322,6 +539,7 @@ def run_live():
         return
     r["cinnamonVersion"] = cinnamon_version
     settings = Gio.Settings.new("org.cinnamon")
+    S["settings"] = settings
     if not settings.get_boolean("development-tools"):
         fail("org.cinnamon development-tools is false; Eval is disabled (gsettings set org.cinnamon development-tools true)")
         return
@@ -349,6 +567,11 @@ def run_live():
         link.symlink_to(target)
         log.append(f"created symlink {link} -> {target}")
         r["installed"] = "symlink"
+    # Only now is the link ours to remove: every branch above that refuses it
+    # (a foreign link under --no-install, a real directory, no link under
+    # --no-install) has returned. undo_tail() removes it only while it still
+    # points at the repo (2026-12-20: it once unlinked one the run had refused).
+    S["link"], S["target"] = link, target
 
     # 2. on a panel? Snapshot the settings files first: Cinnamon keeps
     #    ~/.config/cinnamon/spices/<uuid>/*.json across removal, and this run's
@@ -357,12 +580,11 @@ def run_live():
     spices_dir = Path.home() / ".config" / "cinnamon" / "spices" / uuid
     settings_before = {f.name: f.read_bytes() for f in spices_dir.glob("*.json")} if spices_dir.is_dir() else None
     r["settingsSnapshot"] = sorted(settings_before) if settings_before is not None else None
+    S["spices_dir"], S["settings_before"] = spices_dir, settings_before
     # Same for the applet's runtime data directories (harness.json "runtimeDirs").
-    import filecmp
-    import shutil
-    import tempfile
     runtime_snap = []   # (dir, existed, backup path or None)
     snap_root = Path(tempfile.mkdtemp(prefix="harness-runtime-")) if opts["runtime_dirs"] else None
+    S["snap_root"], S["runtime_snap"] = snap_root, runtime_snap
     for d in opts["runtime_dirs"]:
         rt_dir = Path(os.path.expanduser(d))
         if rt_dir.is_dir():
@@ -371,9 +593,16 @@ def run_live():
             runtime_snap.append((rt_dir, True, backup))
         else:
             runtime_snap.append((rt_dir, False, None))
+    # And the gsettings schemas the run may change outside the applet's files
+    # (the wallpaper, say); lib/gsettings_snapshot.py. Taken before anything
+    # below can touch them, and put back by restore_snapshots() or, when the
+    # run ends early, by the finally at the bottom of this file.
+    gsettings_snap = gsnap.snapshot(gsnap.DEFAULT_SCHEMAS + opts["gsettings"])
+    r["gsettingsSnapshot"] = {sid: len(keys) for sid, keys in gsettings_snap.items()}
     r["runtimeSnapshot"] = [str(t) + (" (existed)" if e else " (absent)") for t, e, _ in runtime_snap]
     enabled_before = settings.get_strv("enabled-applets")
     entries = [e for e in enabled_before if e.split(":")[3] == uuid] if enabled_before else []
+    S["enabled_before"], S["entries"], S["snapped"] = enabled_before, entries, True
     if not entries:
         panels = settings.get_strv("panels-enabled")  # "id:monitor:position"
         panel_ids = [int(p.split(":")[0]) for p in panels]
@@ -385,6 +614,7 @@ def run_live():
             fail(f"panel {panel} is not enabled (have {panel_ids})")
             return
         next_id = settings.get_int("next-applet-id")
+        r["addedToPanel"] = True    # before the write: the undo then also covers a failure half way
         # order = 1 + highest order in that panel's right zone
         orders = [int(e.split(":")[2]) for e in enabled_before if e.startswith(f"panel{panel}:right:")]
         order = (max(orders) + 1) if orders else 0
@@ -392,7 +622,6 @@ def run_live():
         settings.set_int("next-applet-id", next_id + 1)
         settings.set_strv("enabled-applets", enabled_before + [entry])
         Gio.Settings.sync()
-        r["addedToPanel"] = True
         r["panel"] = panel
         log.append(f"added {entry} to enabled-applets (will restore unless --keep)")
         say(f"added {uuid} to panel {panel} as instance {next_id}")
@@ -583,103 +812,10 @@ def run_live():
             log.append("screenshot skipped: could not read applet geometry")
         r["screenshots"] = shots
 
-    # 9. restore, then the post-removal evals
-    def snapshots_differ() -> bool:
-        """True if a settings file or a runtime directory no longer matches its snapshot."""
-        now = {f.name: f.read_bytes() for f in spices_dir.glob("*.json")} if spices_dir.is_dir() else None
-        if (now or {}) != (settings_before or {}):
-            return True
-        for rt_dir, existed, backup in runtime_snap:
-            if rt_dir.exists() != existed:
-                return True
-            if existed:
-                cmp = filecmp.dircmp(rt_dir, backup)
-                pending = [cmp]
-                while pending:
-                    c = pending.pop()
-                    if c.left_only or c.right_only or c.funny_files or \
-                            filecmp.cmpfiles(c.left, c.right, c.common_files, shallow=False)[1:] != ([], []):
-                        return True
-                    pending.extend(c.subdirs.values())
-        return False
-
-    def restore_snapshots() -> list[str]:
-        """Put the settings files and runtime directories back exactly as found.
-        Nothing may be running on them: an instance's teardown flushes pending
-        writes over a restored file."""
-        restored = []
-        if spices_dir.is_dir():
-            for f in spices_dir.glob("*.json"):
-                if settings_before is None or f.name not in settings_before:
-                    f.unlink()
-                    restored.append(f"removed {f.name}")
-        if settings_before:
-            spices_dir.mkdir(parents=True, exist_ok=True)
-            for name, data in settings_before.items():
-                target = spices_dir / name
-                if not target.exists() or target.read_bytes() != data:
-                    target.write_bytes(data)
-                    restored.append(f"restored {name}")
-        if settings_before is None and spices_dir.is_dir() and not any(spices_dir.iterdir()):
-            spices_dir.rmdir()
-            restored.append("removed the settings directory (did not exist before)")
-        for rt_dir, existed, backup in runtime_snap:
-            if rt_dir.exists():
-                shutil.rmtree(rt_dir)
-            if existed:
-                shutil.copytree(backup, rt_dir, symlinks=True)
-                restored.append(f"restored {rt_dir}")
-            else:
-                restored.append(f"removed {rt_dir} (did not exist before)")
-        return restored
-
+    # 9. undo what the run set up (the same code the late cleanup uses), with
+    #    the post-removal evals between the two halves
     removed = r["addedToPanel"] and (not opts["keep"] or opts["uninstall"])
-    if removed:
-        settings.set_strv("enabled-applets", enabled_before)
-        Gio.Settings.sync()
-        log.append("restored enabled-applets")
-        say(f"removed {uuid} from panel {r['panel']} again (use --keep to leave it)")
-        if opts["post"]:
-            time.sleep(1.5)   # let appletManager unload it before we look
-        else:
-            time.sleep(1.0)
-        # The instance is gone, so nothing watches the files any more.
-        restored = restore_snapshots()
-        r["settingsRestored"] = restored
-        log.append("settings: " + (", ".join(restored) if restored else "unchanged"))
-        if restored:
-            say("settings/runtime files put back as found: " + ", ".join(restored))
-    elif not r["addedToPanel"]:
-        # The owner's instance (--use-existing, 2026-10-12): its settings and
-        # runtime data are put back too. It must not be running while they
-        # change, so ReloadXlet is split in two — unload (deleteConfig false,
-        # reload true, as extension.reloadExtension() does), restore, load.
-        if snapshots_differ():
-            unload_js = (f"(function(){{ const E = imports.ui.extension; E.unloadExtension('{uuid}', E.Type.APPLET, false, true);"
-                         f" return !E.getExtension('{uuid}'); }})()")
-            load_js = (f"(function(){{ const E = imports.ui.extension; imports.ui.main._addXletDirectoriesToSearchPath();"
-                       f" E.loadExtension('{uuid}', E.Type.APPLET); return true; }})()")
-            try:
-                ok, out = ev(unload_js)
-                if not (ok and out is True):
-                    fail(f"could not unload the owner's instance to restore its files ({out}); nothing restored")
-                else:
-                    restored = restore_snapshots()
-                    ok, out = ev(load_js)
-                    if not (ok and out is True):
-                        fail(f"reloading the owner's instance after the restore failed ({out}); ReloadXlet by hand")
-                    time.sleep(opts["wait"])
-                    ok, n = ev(f"imports.ui.appletManager.getRunningInstancesForUuid('{uuid}').length")
-                    if n != len(entries):
-                        fail(f"after the restore {n} instance(s) are running, expected {len(entries)}")
-                    r["settingsRestored"] = restored
-                    log.append("owner's instance unloaded, settings/runtime restored, loaded again: " + ", ".join(restored))
-                    say("owner's settings/runtime files put back as found (instance unloaded meanwhile): " + ", ".join(restored))
-            except GLib.Error as e:
-                fail(f"restoring the owner's instance failed: {e.message}")
-        else:
-            r["settingsRestored"] = []
-            log.append("settings: unchanged (owner's instance)")
+    undo_main()
 
     # Post-removal evals prove what removal restored; with no removal there is
     # nothing for them to prove, so they are recorded as skipped.
@@ -692,15 +828,7 @@ def run_live():
             r["postChecks"].append({"expr": expr, "ok": None, "skipped": why})
         log.append(f"post: {len(opts['post'])} post-removal eval(s) skipped — {why}")
         say(f"post skipped ({len(opts['post'])}): nothing was removed — {why}")
-    if snap_root is not None:
-        if r["pass"] or "settingsRestored" in r:
-            shutil.rmtree(snap_root, ignore_errors=True)
-        else:
-            log.append(f"runtime snapshot kept at {snap_root} (the restore did not happen)")
-            say(f"runtime snapshot kept at {snap_root}")
-    if opts["uninstall"] and link.is_symlink():
-        link.unlink()
-        log.append(f"removed symlink {link}")
+    undo_tail()
 
     # 10. Cinnamon still alive? Unloading an applet is when CJS collects its
     #     GObjects; a leaky applet can take the shell down right here
@@ -719,14 +847,54 @@ def run_live():
 # ---------------------------------------------------------------------------
 if opts["tests"]:
     run_tests()
+interrupted = None      # exit code to use once a signal's cleanup is done
 if opts["live"]:
+    # A failed, crashed or interrupted live run still undoes its setup and puts
+    # the gsettings back (the owner's wallpaper), and still writes result.json: SIGTERM becomes an
+    # exit that is caught below, and once one signal has come, further SIGINT/
+    # SIGTERM are ignored so the restore can't be cut short.
+
+    def ignore_signals():
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+
+    def on_sigterm(_s, _f):
+        ignore_signals()
+        sys.exit(143)
+
+    signal.signal(signal.SIGTERM, on_sigterm)
     try:
         run_live()
+    except (KeyboardInterrupt, SystemExit) as e:
+        ignore_signals()
+        interrupted = 130 if isinstance(e, KeyboardInterrupt) else (e.code if isinstance(e.code, int) else 1)
+        failures.append(f"live check interrupted ({type(e).__name__})")
+        result["live"]["pass"] = False
+        result["live"]["ran"] = True
+        result["live"]["interrupted"] = type(e).__name__
     except Exception as e:  # noqa: BLE001 — a harness crash is a FAIL, not a traceback-only exit
         failures.append(f"live check crashed: {type(e).__name__}: {e}")
         result["live"]["pass"] = False
         result["live"]["ran"] = True
         result["live"]["crash"] = repr(e)
+    finally:
+        # A run that ended early, crashed or was interrupted still undoes its
+        # setup (panel entry, settings files, runtime dirs, gsettings, --uninstall);
+        # after a normal run this does nothing. See undo_main() in run_live.
+        if late_undo_hook:
+            try:
+                late_undo_hook("interrupted" if interrupted is not None else
+                               "crashed" if "crash" in result["live"] else "run ended early")
+            except Exception as e:  # noqa: BLE001 — still write result.json
+                failures.append(f"late cleanup failed: {type(e).__name__}: {e}")
+        if gsettings_snap and not opts["keep"]:
+            try:
+                late = restore_gsettings()
+                result["live"]["gsettingsRestoredLate"] = late
+                if late:
+                    say("gsettings put back after an early end: " + ", ".join(late))
+            except Exception as e:  # noqa: BLE001 — still write result.json; the snapshot is kept in memory only
+                failures.append(f"gsettings restore after an early end failed: {type(e).__name__}: {e}")
 
 result["pass"] = not failures and (not opts["tests"] or result["tests"].get("pass")) and (not opts["live"] or result["live"].get("pass"))
 result["failures"] = failures
@@ -736,4 +904,4 @@ say(("PASS" if result["pass"] else "FAIL") + f" {uuid} v{result['version']} — 
     f" → {app.out_dir.relative_to(GROUP_ROOT)}/result.json")
 for fmsg in failures:
     say("  - " + fmsg)
-sys.exit(0 if result["pass"] else 1)
+sys.exit(interrupted if interrupted is not None else 0 if result["pass"] else 1)
