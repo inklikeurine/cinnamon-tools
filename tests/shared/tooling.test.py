@@ -150,8 +150,9 @@ with tempfile.TemporaryDirectory(prefix="scaffold-") as tmp:
     repo = group / "fakevpn"
     ok((repo / ".git").is_dir(), "the applet is its own git repo")
     for f in ("AGENTS.md", "CLAUDE.md", "UNLICENSE", ".gitignore", ".claude/settings.json",
-              ".github/workflows/checks.yml", ".github/workflows/guards.yml", ".github/pull_request_template.md", ".github/dependabot.yml"):
+              ".github/workflows/checks.yml", ".github/pull_request_template.md", ".github/dependabot.yml"):
         ok((repo / f).exists(), f"repo file {f}")
+    ok(not (repo / ".github/workflows/guards.yml").exists(), "no pull request guards")
     agents = (repo / "AGENTS.md").read_text(encoding="utf-8")
     ok(not re.search(r"^@\S", agents, re.M), "AGENTS.md is self-contained (no @ imports)")
     ok("fakevpn@inklikeurine" in agents and "__UUID__" not in agents, "AGENTS.md placeholders filled")

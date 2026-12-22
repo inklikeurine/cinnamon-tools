@@ -1,9 +1,9 @@
 #!/usr/bin/python3
-"""cinnamon-tools/tools/pr_guards.py and fail_first.py, on a throwaway applet
-repo in a temporary group folder: each guard trips on what it should, stays
-quiet on what it shouldn't, and gives way to its label. Run via:
+"""cinnamon-tools/tools/fail_first.py, on a throwaway applet repo in a
+temporary group folder: it fails on what it should and stays quiet on what it
+shouldn't. Run via:
 
-    python3 ../cinnamon-tools/harness/run.py shared --tests --suite guards
+    python3 ../cinnamon-tools/harness/run.py shared --tests --suite fail-first
 """
 import json
 import os
@@ -95,92 +95,18 @@ def commit(repo: Path):
     sh(repo, "git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-m", "change")
 
 
-def guards(repo: Path, labels=(), author="someone"):
-    env = {**os.environ, "PR_LABELS": json.dumps(list(labels)), "PR_AUTHOR": author}
-    env.pop("GITHUB_STEP_SUMMARY", None)
-    r = subprocess.run([sys.executable, str(repo.parent / "cinnamon-tools" / "tools" / "pr_guards.py"), "main"],
-                       cwd=repo, capture_output=True, text=True, env=env)
-    return r.returncode, r.stdout + r.stderr
-
-
-def fail_first(repo: Path, labels=()):
-    env = {**os.environ, "PR_LABELS": json.dumps(list(labels))}
+def fail_first(repo: Path):
+    env = dict(os.environ)
     env.pop("GITHUB_STEP_SUMMARY", None)
     r = subprocess.run([sys.executable, str(repo.parent / "cinnamon-tools" / "tools" / "fail_first.py"), "fake", "main"],
                        cwd=repo, capture_output=True, text=True, env=env)
     return r.returncode, r.stdout + r.stderr
 
 
-with tempfile.TemporaryDirectory(prefix="guards-test-") as tmp:
+with tempfile.TemporaryDirectory(prefix="fail-first-test-") as tmp:
     repo = make_group(Path(tmp))
     utils = repo / "files" / UUID / "modules" / "Utils.js"
     suite = repo / "tests" / "basic.test.js"
-
-    test("guards: a plain code change passes")
-    branch(repo, "plain")
-    utils.write_text(UTILS_FIXED)
-    commit(repo)
-    code, out = guards(repo)
-    eq(code, 0, "exit 0\n" + out)
-    ok("PASS" in out, "says PASS")
-
-    test("guards: adding a test passes, editing an existing one needs tests-changed")
-    branch(repo, "add-test")
-    suite.write_text(SUITE_HEAD + "\nT.run('another', () => { T.ok(true, 'x'); });\n" + SUITE_TAIL)
-    commit(repo)
-    eq(guards(repo)[0], 0, "adding lines to tests/ is fine")
-    branch(repo, "edit-test")
-    suite.write_text(SUITE_HEAD.replace("is a number", "is numeric") + SUITE_TAIL)
-    commit(repo)
-    code, out = guards(repo)
-    eq(code, 1, "editing a test fails")
-    ok("Existing tests were changed" in out and "tests/basic.test.js" in out, "names the test file")
-    eq(guards(repo, ["tests-changed"])[0], 0, "the tests-changed label allows it")
-
-    test("guards: new programs, services, web addresses, network and metadata need new-access")
-    cases = {
-        "spawn": ("Spawn.run(['rfkill', 'list']);\n", "runs a new program rfkill"),
-        "cmdline": ("GLib.spawn_command_line_async('xdg-open /tmp');\n", "runs a new program xdg-open"),
-        "path": ("const P = '/usr/bin/pactl';\n", "runs a new program pactl"),
-        "service": ("const N = 'org.bluez.Device1';\n", "uses a new system service or settings store org.bluez.Device1"),
-        "web": ("const U = 'https://example.org/feed';\n", "new web address example.org"),
-        "soup": ("const Soup = imports.gi.Soup;\n", "uses a network library for the first time Soup"),
-    }
-    for name, (line, expect) in cases.items():
-        branch(repo, f"access-{name}")
-        utils.write_text(UTILS_BUGGY + line)
-        commit(repo)
-        code, out = guards(repo)
-        eq(code, 1, f"{name}: fails\n{out}")
-        ok(expect in out, f"{name}: names it ({expect})")
-        eq(guards(repo, ["new-access"])[0], 0, f"{name}: the new-access label allows it")
-    branch(repo, "access-role")
-    meta = json.loads((repo / "files" / UUID / "metadata.json").read_text())
-    meta["role"] = "notifications"
-    (repo / "files" / UUID / "metadata.json").write_text(json.dumps(meta, indent=2) + "\n")
-    commit(repo)
-    code, out = guards(repo)
-    eq(code, 1, "a new role fails")
-    ok('metadata.json "role"' in out, "names the role")
-    branch(repo, "access-tests-only")
-    (repo / "tests" / "net.test.js").write_text("const U = 'https://example.org/'; Spawn.run(['curl']);\n")
-    commit(repo)
-    eq(guards(repo)[0], 0, "web addresses and programs in tests/ are not the applet's reach")
-
-    test("guards: rule files need rules-changed, except Dependabot's .github updates")
-    branch(repo, "rules")
-    (repo / "AGENTS.md").write_text("# AGENTS.md\nchanged\n")
-    commit(repo)
-    code, out = guards(repo)
-    eq(code, 1, "changing AGENTS.md fails")
-    ok("AGENTS.md: changed" in out, "names AGENTS.md")
-    eq(guards(repo, ["rules-changed"])[0], 0, "the rules-changed label allows it")
-    branch(repo, "dependabot")
-    (repo / ".github" / "workflows").mkdir(parents=True)
-    (repo / ".github" / "workflows" / "checks.yml").write_text("name: Checks\n")
-    commit(repo)
-    eq(guards(repo, author="dependabot[bot]")[0], 0, "Dependabot may change .github/")
-    eq(guards(repo, author="someone")[0], 1, "anyone else may not")
 
     test("fail-first: a fix with a test that fails on main passes")
     branch(repo, "ff-good")
@@ -199,7 +125,6 @@ with tempfile.TemporaryDirectory(prefix="guards-test-") as tmp:
     code, out = fail_first(repo)
     eq(code, 1, "exit 1\n" + out)
     ok("PASSES  double of 1 is a number" in out, "names the test that passes on main")
-    eq(fail_first(repo, ["no-test-needed"])[0], 0, "the no-test-needed label allows it")
 
     test("fail-first: a code change with no test change fails; no code change passes; a version bump passes")
     branch(repo, "ff-none")

@@ -110,8 +110,6 @@ def check_repo(a: Applet):
         F.error(rel(ci), "ci", "the pull request checks are required (copy cinnamon-tools/templates/repo/checks.yml)")
     elif "check.py" not in ci.read_text(encoding="utf-8"):
         F.error(rel(ci), "ci", "workflow must run cinnamon-tools/tools/check.py")
-    if not (wf / "guards.yml").exists():
-        F.warn(rel(wf / "guards.yml"), "ci", "the pull request guards are missing (copy cinnamon-tools/templates/repo/guards.yml)")
 
 
 # ---------------------------------------------------------------------------

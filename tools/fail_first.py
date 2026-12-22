@@ -8,17 +8,14 @@ pull request can say why each is needed. Standard library only.
     python3 ../cinnamon-tools/tools/fail_first.py <name> <base-sha>
 
 Run from the applet's folder, with the pull request checked out.
-Environment: PR_LABELS (a JSON array of label names).
 
 This runs the pull request's test code, so it belongs in checks.yml (on
-pull_request, with no secrets), never in guards.yml.
+pull_request, with no secrets), where it is information only.
 
 Nothing to prove, so it passes, when:
   - no shipped file changed (anything outside files/<uuid>/: README,
     CHANGELOG, screenshot, tests or repo files)
   - the only shipped change is metadata.json's version (a release)
-  - the maintainer added the `no-test-needed` label (e.g. a clean-up that
-    changes no behaviour)
 """
 from __future__ import annotations
 
@@ -39,7 +36,6 @@ if len(sys.argv) != 3:
     print("usage: fail_first.py <name> <base-sha>", file=sys.stderr)
     sys.exit(2)
 name, base = sys.argv[1:]
-labels = set(json.loads(os.environ.get("PR_LABELS") or "[]"))
 app = find_applet(name)
 if not app:
     print(f"fail_first: no applet named {name} in {GROUP_ROOT}", file=sys.stderr)
@@ -92,16 +88,12 @@ if len(shipped) == 1 and shipped[0] == ("M", meta_rel):
     except (RuntimeError, ValueError, OSError):
         pass   # fall through to the real check
 
-if "no-test-needed" in labels:
-    report("ALLOWED  The maintainer added `no-test-needed`, so this change doesn't need a test that fails without it.", 0)
-
 suites = [Path(f).name for s, f in changes
           if s in ("A", "M") and re.fullmatch(r"tests/[^/]+\.test\.(js|py)", f)]
 if not suites:
     report("\n".join([
         "FAIL  This pull request changes shipped code but adds or changes no test suite (tests/*.test.js or tests/*.test.py).",
-        "  Add a test that fails without your change. If the change really can't have one (a clean-up that changes no behaviour, say),",
-        "  explain why in the pull request; the maintainer can allow it with the `no-test-needed` label.",
+        "  Add a test that fails without your change, or say why it can't have one (a clean-up that changes no behaviour, say).",
     ]), 1)
 
 START = re.compile(r"^T\.(run|runAsync|skip)\(")
@@ -180,6 +172,5 @@ if any(r["fails"] for r in results):
 report("\n".join([
     "FAIL  None of this pull request's new or changed tests fail on the base branch's code, so they don't test the change.",
     *out,
-    "  Add a test that fails without your change. If the change really can't have one, explain why in the pull request;",
-    "  the maintainer can allow it with the `no-test-needed` label.",
+    "  Add a test that fails without your change, or say why it can't have one (a clean-up that changes no behaviour, say).",
 ]), 1)

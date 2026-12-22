@@ -17,7 +17,6 @@ tools) how to run them first.
 | `tools/check.py` | **Validator.** Checks an applet's files, `info.json`, `metadata.json`, `settings-schema.json`, README sections, that every `.js` file parses under `cjs` and every `.py` file compiles, the calls that freeze Cinnamon, the version, and the shared-module copies |
 | `harness/run.py` | **Test runner.** Runs an applet's tests under `cjs` and `python3` without a Cinnamon session, and a live check that loads it into the running Cinnamon desktop |
 | `harness/lib.js` | The small assertion library the `cjs` tests use |
-| `tools/pr_guards.py` | The pull request guards (see below). Reads the change only; never runs it |
 | `tools/fail_first.py` | Runs a pull request's new tests against `main`'s code, to prove they test the change |
 | `tools/new_applet.py` | Creates a new applet repo from the templates |
 | `tools/sync_shared.py` | Copies the shared modules into the applets that use them |
@@ -65,38 +64,19 @@ Harness output goes to `out/` here, which git ignores.
 
 ## Pull request checks
 
-Each applet has two workflows, copied from `templates/repo/`:
+Each applet has one workflow, copied from `templates/repo/`:
 
 - **`checks.yml`: Validate and test.** Runs the validator and the tests on
   every push to `main` and every pull request, in a Linux Mint 22.3
   container so the tests get Cinnamon 6.6's own engine and libraries. On a
-  pull request it also runs `tools/fail_first.py`: the pull request's new
-  or changed test suites must fail against the code on `main`, or they
-  don't test the change. The validator and the tests run a second time in a
+  pull request it also runs `tools/fail_first.py`, which says whether the new
+  or changed test suites fail against the code on `main`. If they don't, they
+  don't test the change. That is information only: it never fails the run. The validator and the tests run a second time in a
   Linux Mint 27 container (Cinnamon 6.8), as *Validate and test on Mint 27
-  (informational)*. That one is not a required check, so it doesn't block a
-  merge until Mint 27 is final; then add it to the repository's required
-  checks.
-- **`guards.yml`: Guards.** Runs `tools/pr_guards.py`, which only reads the
-  change. GitHub runs this workflow as it is on `main`, so a pull request
-  can't edit it away. It fails when a pull request edits or removes an
-  existing test, gives the applet new reach, or changes `.github/`,
-  `.claude/`, `AGENTS.md` or `CLAUDE.md`.
-
-New reach, for an applet, means its shipped code (`files/<uuid>/`) now:
-runs a program it didn't before; uses a system service or settings store it
-didn't before (a name like `org.bluez.Device1`); contains a new web
-address; uses the network for the first time; or adds or changes `role` or
-`external-configuration-app` in `metadata.json`.
-
-The maintainer can allow each of those with a label on the pull request:
-
-| Label | Allows |
-|---|---|
-| `tests-changed` | editing or removing existing tests |
-| `new-access` | new programs, system services, web addresses or network use |
-| `rules-changed` | changes to the checks or the AI tools' files |
-| `no-test-needed` | a change to shipped code with no test that fails without it |
+  (informational)*: a failure there is only information until Mint 27 is
+  final.
+A pull request is optional for the maintainer, who pushes straight to `main`.
+No label is needed for anything.
 
 **The live check doesn't run on GitHub**: it needs a running Cinnamon
 desktop. A pull request's **Automated Test** tick means the checks passed

@@ -32,9 +32,9 @@ If a check wasn't run, say why (the live check needs a Cinnamon desktop):
 
 - [ ] One fix or feature only
 - [ ] New tests added that fail without this change (if shipped code changed)
-- [ ] No existing test, sample file or `harness.json` entry edited or removed (or explained above, for the maintainer to allow)
-- [ ] No new programs, system services, web addresses or network use (or explained above, for the maintainer to allow)
-- [ ] Nothing changed in `.github/`, `.claude/`, `AGENTS.md` or `CLAUDE.md` (or explained above, for the maintainer to allow)
+- [ ] No existing test, sample file or `harness.json` entry edited or removed (or explained above)
+- [ ] No new programs, system services, web addresses or network use (or explained above)
+- [ ] Nothing changed in `.github/`, `.claude/`, `AGENTS.md` or `CLAUDE.md` (or explained above)
 - [ ] No edits to `files/<uuid>/modules/shared/` (those are copies; fix `cinnamon-tools/shared/` instead)
 - [ ] `README.md` and `screenshot.png` updated (if behaviour, settings or looks changed)
 - [ ] `version` and `CHANGELOG.md` left alone (the maintainer does those at release)

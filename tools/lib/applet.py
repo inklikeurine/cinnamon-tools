@@ -1,6 +1,6 @@
 """Shared helpers for cinnamon-tools: constants, applet discovery, metadata
 loading, syntax/safety scans, tree hashing. Standard library only. Used by
-check.py, new_applet.py, package.py, on_edit.py, pr_guards.py, fail_first.py
+check.py, new_applet.py, package.py, on_edit.py, fail_first.py
 and harness/run.py.
 
 Layout (README.md → "Layout"): these tools are ~/src/cinnamon/cinnamon-tools/
