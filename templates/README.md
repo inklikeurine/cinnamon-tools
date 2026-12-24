@@ -11,7 +11,7 @@ panel, what happens when you click it, what it changes on the desktop. -->
 
 ## Requirements
 
-- Cinnamon 6.6+ on X11 (Linux Mint 22.3+). Wayland sessions are not supported.
+- Cinnamon 6.6+ (Linux Mint 22.3+).
 - <!-- every external command or package, with its apt name, and what happens without it. Delete the line if there are none. -->
 
 ## Install

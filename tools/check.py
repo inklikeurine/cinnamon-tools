@@ -460,8 +460,6 @@ def check_readme(a: Applet, meta: dict | None):
         F.error(f, "source-link", f"must link to {src}")
     if not re.search(r"cinnamon\s*6\.6|mint\s*22\.3", md, re.I):
         F.error(f, "requirements", "must say Cinnamon 6.6+ / Linux Mint 22.3+")
-    if not re.search(r"\bx11\b", md, re.I):
-        F.warn(f, "requirements", "should say the applet is for X11 sessions")
     if not re.search(r"at\s+(your|the user'?s)\s+own\s+risk", md, re.I):
         F.error(f, "ai-generated", "AI-generated section must say the applet is used at the user's own risk")
     lic = re.search(r"^##\s+License\s*$([\s\S]*?)(?=^##\s|\Z)", md, re.M | re.I)
