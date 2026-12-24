@@ -116,10 +116,10 @@ above. It never restarts Cinnamon.
 These keep the applet safe, keep Cinnamon responsive, and keep it
 acceptable to Cinnamon Spices:
 
-- **Cinnamon 6.6 or newer, X11, Linux Mint 22.3 or newer only.** No
-  compatibility code for older Cinnamon, other desktops or Wayland. But
-  don't reach for X11-only tools (`xrandr`, `xdotool`, Gdk screen tricks)
-  when a Cinnamon API gives the same answer (`Main.layoutManager.monitors`,
+- **Cinnamon 6.6 or newer, Linux Mint 22.3 or newer only.** No
+  compatibility code for older Cinnamon or other desktops. Don't use
+  X11-only tools (`xrandr`, `xdotool`, Gdk screen tricks) when a Cinnamon
+  API gives the same answer (`Main.layoutManager.monitors`,
   `global.display`).
 - **CJS, not Node.** The applet runs inside Cinnamon's JavaScript engine.
   There is no npm, no DOM, no `setTimeout`. GObject libraries come from
@@ -181,7 +181,8 @@ acceptable to Cinnamon Spices:
 - **Nothing leaves the computer** unless the feature needs it, and the
   README says so.
 - **Look it up, don't go from memory.** Cinnamon's APIs change between
-  releases. Check how Cinnamon 6.6's own code does it before using an API.
+  releases. Check how Cinnamon's own code handles something before using an
+  API.
 
 <!-- PER-APPLET: add rules that only apply to this applet here. -->
 
@@ -232,10 +233,10 @@ still the last word.
 - The README is for users and is also shown on the Spices site. It keeps
   these sections, in this order: the title (the same as `name` in
   `metadata.json`), a plain description, `## Features`, `## Requirements`
-  (Cinnamon 6.6+ / Linux Mint 22.3+ on X11, and every program or package
-  the applet needs), `## Install`, `## Usage`, `## Notes / caveats` (where
-  data is written, network use, or "none"), `## AI-generated` (used at the
-  user's own risk) and `## License`. The validator checks them.
+  (Cinnamon 6.6+ / Linux Mint 22.3+), `## Install`, `## Usage`,
+  `## Notes / caveats` (where data is written, network use, or "none"),
+  `## AI-generated` (used at the user's own risk) and `## License`. The
+  validator checks them.
 - The README describes the applet **as it is now**. No "used to…" or
   "fixed in 0.3". History lives in `CHANGELOG.md` only.
 
